@@ -3,10 +3,12 @@ from layers.SelfAttention_Family import FullAttention, AttentionLayer
 from layers.Embed import DataEmbedding_inverted
 from layers.revin import RevIN
 from layers.TAPA_Embed import TAPAModule, TAPAModule_V2  # TAPA: soft-boundary dynamic patching
+from layers.Transformer_Enc import Encoder_PVA, EncoderLayer_PVA, SelfAttention, Encoder_TRA, EncoderLayer_TRA, TrendRestorationAttention
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import math
+from einops import rearrange
 
 class EncoderLayer(nn.Module):
     def __init__(self, attention, d_model, d_ff=None, dropout=0.1, activation="relu", num_latent_token=0):
@@ -225,19 +227,28 @@ class Model(nn.Module):
         self.prompt_embeddings = nn.Embedding(self.num_latent_token * self.num_segs, self.d_model)
         nn.init.xavier_uniform_(self.prompt_embeddings.weight)
 
-        self.encoder = Encoder([
-            EncoderLayer(
-                AttentionLayer(
-                    FullAttention(False, configs.factor, attention_dropout=configs.dropout,
-                                  output_attention=False), configs.d_model, configs.n_heads),
+        self.encoder = Encoder_TRA([
+            EncoderLayer_TRA(
+                TrendRestorationAttention(d_model=configs.d_model, n_heads=configs.n_heads, dropout=configs.dropout),
                 configs.d_model,
                 configs.d_ff,
-                dropout=configs.dropout,
-                activation=configs.activation,
-                # open mask seq_len
-                # num_latent_token=configs.num_latent_token,
+                dropout=configs.dropout
             ) for l in range(configs.e_layers)
-        ], norm_layer=nn.Sequential(Transpose(1,2), nn.BatchNorm1d(configs.d_model), Transpose(1,2)))
+        ], norm_layer=nn.LayerNorm(configs.d_model))
+
+        # Encoder_PVA for multi-variable interaction on last patch
+        self.v_layers = getattr(configs, "v_layers", 2)
+        self.Encoder_PVA = Encoder_PVA(
+            [
+                EncoderLayer_PVA(
+                    SelfAttention(d_model=configs.d_model, n_heads=configs.n_heads, dropout=configs.dropout),
+                    configs.d_model,
+                    configs.d_ff,
+                    dropout=configs.dropout
+                ) for l in range(self.v_layers)
+            ],
+            norm_layer=nn.LayerNorm(configs.d_model)
+        )
 
         self.enc_embedding = DataEmbedding_inverted(configs.seq_len, configs.d_model, configs.embed, configs.freq,
                                                     configs.dropout)
@@ -328,7 +339,21 @@ class Model(nn.Module):
         x_enc = x_enc.permute(0, 2, 1)
         # u: [bs * nvars x patch_num x d_model]
         enc_out, n_vars, cls_pred = self.patch_embedding(x_enc)
-        
+
+        # ========== Encoder_PVA: Multi-variable interaction on last patch ==========
+        # Extract last patch and reshape for variable-wise attention
+        enc_out_main = enc_out[:, :-1, :]  # [B*n_vars, patch_num-1, d_model]
+        enc_out_last = enc_out[:, -1:, :]  # [B*n_vars, 1, d_model]
+        # Reshape: [B*n_vars, 1, d_model] -> [B, n_vars, d_model]
+        enc_out_last = rearrange(enc_out_last, '(b n) p d -> (b p) n d', b=B, n=n_vars)
+        # Apply Encoder_PVA for multi-variable interaction
+        enc_out_last, _ = self.Encoder_PVA(enc_out_last)
+        # Reshape back: [B, n_vars, d_model] -> [B*n_vars, 1, d_model]
+        enc_out_last = rearrange(enc_out_last, '(b p) n d -> (b n) p d', b=B, n=n_vars)
+        # Concatenate back to full sequence
+        enc_out = torch.cat([enc_out_main, enc_out_last], dim=1)
+        # ========================================================================
+
         # mask
         if self.mask_ratio > 0 and self.training:
             enc_mask = torch.reshape(
@@ -343,10 +368,16 @@ class Model(nn.Module):
             dec_mask = None
         else:
             dec_mask = None
-        
+
+        # ========== Trend-Stationary Decomposition ==========
+        # Compute patch-level means for trend restoration
+        patch_means = enc_out.mean(dim=1, keepdim=True)  # [B*C, 1, d_model]
+        # Detrend: remove patch means for stationary processing
+        enc_out = enc_out - patch_means
+
         # enc_out shape: torch.Size([B * C, patch_num, d_model])
         enc_out = torch.cat([enc_out, extra_token], dim=1)
-        
+
 
         for i in range(self.num_segs):
             # Prompt embedding for segment i
@@ -356,8 +387,8 @@ class Model(nn.Module):
             # Concatenate prompt, patch embeddings, global channel
             segment_input = torch.cat([prompt, enc_out], dim=1)  # [B*C, prompt+patch+1, d_model]
 
-            # Encoder forward
-            segment_out, _ = self.encoder(segment_input)
+            # Encoder forward with patch_means for trend restoration
+            segment_out, _ = self.encoder(segment_input, tau=None, delta=patch_means)
             segment_out = segment_out[:, self.num_latent_token:self.num_latent_token + self.patch_num, :]  # remove prompt
 
             # Reshape: [B*C, patch_num, d_model] → [B, C, d_model, patch_num]
@@ -370,6 +401,16 @@ class Model(nn.Module):
         # Concatenate all segment outputs: [B, C, pred_len]
         dec_out = torch.cat(seg_outputs, dim=2)
         dec_out = dec_out.permute(0, 2, 1)  # → [B, pred_len, C]
+
+        # ========== Trend Restoration ==========
+        # Map patch_means from [B*C, 1, d_model] to pred_len dimension
+        # patch_means: [B*C, 1, d_model] -> [B, C, d_model] -> [B, pred_len, C]
+        patch_means_2d = patch_means.view(B, C, self.d_model)  # [B, C, d_model]
+        # Simple linear projection to pred_len dimension
+        patch_means_expanded = patch_means_2d.mean(dim=-1)  # [B, C] - aggregate d_model
+        patch_means_expanded = patch_means_expanded.unsqueeze(1).expand(-1, self.pred_len, -1)  # [B, pred_len, C]
+        # Add trend back to output
+        dec_out = dec_out + patch_means_expanded
 
         # De-normalize
         if self.revin:

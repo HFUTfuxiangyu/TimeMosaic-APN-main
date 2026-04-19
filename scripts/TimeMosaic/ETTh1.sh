@@ -119,7 +119,7 @@ python -u run.py \
   --train_epochs 10 \
   --itr 1 \
   --num_workers 0 \
-  --use_amp True \
+  --use_amp  \
   --batch_size 4 \
   --d_model 128 \
   --d_ff 256
