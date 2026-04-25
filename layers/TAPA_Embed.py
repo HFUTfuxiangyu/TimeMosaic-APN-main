@@ -4,12 +4,16 @@ Reference: APN Paper - "Rethinking Irregular Time Series Forecasting"
 
 This module implements soft-boundary dynamic patching using attention-based
 aggregation instead of hard adaptive patching with Gumbel-Softmax.
+
+Enhanced with Adaptive Patch Mean Decoupling (APMD) for better shape-trend separation.
 """
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import math
+
+from layers.APMD import AdaptivePatchMeanDecoupling
 
 
 class PositionalEmbedding(nn.Module):
@@ -99,6 +103,13 @@ class TAPAModule(nn.Module):
             for patch_len in patch_len_list
         ])
 
+        # Adaptive Patch Mean Decoupling (APMD) for shape-trend separation
+        # Note: For TAPAModule, APMD is applied after attention aggregation in the d_model dimension
+        self.apmd = AdaptivePatchMeanDecoupling()
+
+        # Storage for patch means (for trend tracking and restoration)
+        self.register_buffer('patch_means', None)
+
     def _calculate_patch_num(self):
         """
         Calculate number of patches to match the original Model's expected patch_num.
@@ -156,15 +167,16 @@ class TAPAModule(nn.Module):
 
     def forward(self, x):
         """
-        Forward pass of TAPA module
+        Forward pass of TAPA module with APMD integration
 
         Args:
             x: [B, C, L] - input time series
 
         Returns:
-            x_patch: [B*C, patch_num, d_model] - patch embeddings
+            x_patch: [B*C, patch_num, d_model] - normalized patch embeddings (shape-only)
             n_vars: number of channels (C)
             dummy_cls_pred: placeholder for compatibility with original interface
+            patch_means: [B*C, num_patches, 1] - captured local trends for restoration
         """
         B, C, L = x.shape
         device = x.device
@@ -189,8 +201,22 @@ class TAPAModule(nn.Module):
             # [B*C, num_patches, patch_len, d_model] * [B*C, num_patches, patch_len, 1]
             aggregated = torch.sum(windows * attn_weights.unsqueeze(-1), dim=2)  # [B*C, num_patches, d_model]
 
-            multi_scale_patches.append(aggregated)
-            actual_patch_nums.append(aggregated.size(1))
+            # APMD: Decouple shape and trend in the aggregated d_model dimension
+            # For TAPAModule, we apply APMD on the d_model dimension (last dim)
+            # This helps the model learn cleaner patch-level representations
+            shape_tensor, patch_means_scale = self.apmd.normalize(aggregated)
+            # shape_tensor: [B*C, num_patches, d_model] - normalized patch embeddings
+            # patch_means_scale: [B*C, num_patches, 1] - captured trends per patch
+
+            multi_scale_patches.append(shape_tensor)
+            actual_patch_nums.append(shape_tensor.size(1))
+
+            # Store patch means for this scale (will be combined later)
+            if self.patch_means is None:
+                self.patch_means = patch_means_scale
+            else:
+                # Align dimensions if needed and accumulate
+                self.patch_means = torch.cat([self.patch_means, patch_means_scale], dim=1)
 
         # Normalize scale weights
         scale_weights_norm = F.softmax(self.scale_weights, dim=0)
@@ -226,7 +252,9 @@ class TAPAModule(nn.Module):
         # Dummy cls_pred for compatibility (TAPA doesn't use hard classification)
         dummy_cls_pred = torch.zeros(B * C, device=device)
 
-        return x_patch, C, dummy_cls_pred
+        # Return patch means for potential trend restoration in later stages
+        # patch_means: [B*C, total_patches_scales, 1] - captured local trends per patch
+        return x_patch, C, dummy_cls_pred, self.patch_means
 
 
 class TAPAModule_V2(nn.Module):
@@ -251,6 +279,12 @@ class TAPAModule_V2(nn.Module):
 
         # Patch projection
         self.value_embedding = nn.Linear(patch_len, d_model, bias=False)
+
+        # Adaptive Patch Mean Decoupling (APMD) for shape-trend separation
+        self.apmd = AdaptivePatchMeanDecoupling()
+
+        # Storage for patch means (for trend tracking and restoration)
+        self.register_buffer('patch_means', None)
 
         # Learnable boundary attention: determines soft boundaries
         # Input: local statistics (mean, std, trend) of each potential patch
@@ -300,15 +334,16 @@ class TAPAModule_V2(nn.Module):
 
     def forward(self, x):
         """
-        Forward pass
+        Forward pass with APMD integration
 
         Args:
             x: [B, C, L] input time series
 
         Returns:
-            x_patch: [B*C, patch_num, d_model]
+            x_patch: [B*C, patch_num, d_model] - normalized patch embeddings (shape-only)
             n_vars: C
             dummy_cls_pred: placeholder
+            patch_means: [B*C, num_patches, 1] - captured local trends for restoration
         """
         B, C, L = x.shape
         device = x.device
@@ -321,14 +356,23 @@ class TAPAModule_V2(nn.Module):
         # local_features: [B*C, num_patches, 3]
         # patches: [B*C, num_patches, patch_len]
 
+        # APMD: Decouple shape and trend by normalizing patches
+        # shape_tensor: [B*C, num_patches, patch_len] - pure shape without local mean
+        # patch_means: [B*C, num_patches, 1] - captured local trends for restoration
+        shape_tensor, patch_means = self.apmd.normalize(patches)
+
+        # Store patch means for potential trend restoration later
+        self.patch_means = patch_means
+
         # Compute boundary attention weights
         boundary_weights = self.boundary_attention(local_features)  # [B*C, num_patches, 1]
 
         # Normalize weights (optional: can be skipped for softer boundaries)
         # Here we use them directly for soft interpolation
 
-        # Project patches to d_model
-        patch_emb = self.value_embedding(patches)  # [B*C, num_patches, d_model]
+        # Project shape_tensor (not original patches) to d_model
+        # This ensures the embedding learns pure morphological patterns
+        patch_emb = self.value_embedding(shape_tensor)  # [B*C, num_patches, d_model]
 
         # Apply soft boundary weighting
         # This creates smooth transitions between patches
@@ -342,4 +386,6 @@ class TAPAModule_V2(nn.Module):
 
         dummy_cls_pred = torch.zeros(B * C, device=device)
 
-        return patch_emb, C, dummy_cls_pred
+        # Return patch means for potential trend restoration in later stages
+        # patch_means: [B*C, num_patches, 1] - captured local trends per patch
+        return patch_emb, C, dummy_cls_pred, patch_means

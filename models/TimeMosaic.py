@@ -270,6 +270,16 @@ class Model(nn.Module):
             # patch masking，只需要设定比例
             self.mask_ratio = 0
 
+        # ========== Trend Predictor (APMD Complementary Branch) ==========
+        # A two-layer MLP to predict future local means (trend) from input sequence
+        # This completes the Patch-Mean Decoupling loop by predicting the trend component
+        # Input: [B, C, seq_len] -> Output: [B, C, pred_len]
+        self.trend_predictor = nn.Sequential(
+            nn.Linear(configs.seq_len, configs.d_ff),
+            nn.ReLU(),
+            nn.Linear(configs.d_ff, configs.pred_len)
+        )
+
 
 
     def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask):
@@ -285,6 +295,10 @@ class Model(nn.Module):
         
         seg_outputs = []
         B, C = x_enc.shape[0], x_enc.shape[2]
+
+        # Save original normalized input for trend prediction (before permute)
+        # x_enc is [B, seq_len, C] at this point
+        x_enc_normalized = x_enc.clone()
         
         if self.mask_ratio > 0 and self.training:
             x_enc[mask] = 0.0
@@ -327,7 +341,7 @@ class Model(nn.Module):
 
         x_enc = x_enc.permute(0, 2, 1)
         # u: [bs * nvars x patch_num x d_model]
-        enc_out, n_vars, cls_pred = self.patch_embedding(x_enc)
+        enc_out, n_vars, cls_pred,patch_means= self.patch_embedding(x_enc)
         
         # mask
         if self.mask_ratio > 0 and self.training:
@@ -377,6 +391,29 @@ class Model(nn.Module):
         else:
             dec_out = dec_out * stdev[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1)
             dec_out = dec_out + means[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1)
+
+        # ========== Trend Prediction and Fusion (APMD) ==========
+        # dec_out currently contains pure shape prediction (de-normalized)
+        # Now we predict and add the trend component from the trend_predictor branch
+
+        # Use the original normalized input to predict future trend (local means)
+        # x_enc_normalized is [B, seq_len, C] - saved before permute operation
+
+        # Reshape for trend prediction: [B, seq_len, C] -> [B*C, seq_len]
+        x_enc_reshaped = x_enc_normalized.permute(0, 2, 1).reshape(B * C, self.seq_len)
+
+        # Predict future trend: [B*C, seq_len] -> trend_predictor -> [B*C, pred_len]
+        predicted_trend = self.trend_predictor(x_enc_reshaped)  # [B*C, pred_len]
+
+        # Reshape to match dec_out dimensions: [B*C, pred_len] -> [B, pred_len, C]
+        predicted_trend = predicted_trend.reshape(B, C, self.pred_len).permute(0, 2, 1)  # [B, pred_len, C]
+
+        # De-normalize the predicted trend to match dec_out scale
+        predicted_trend = predicted_trend * stdev[:, 0, :].unsqueeze(1).repeat(1, self.pred_len, 1)
+
+        # Add trend to shape prediction (APMD denormalize: shape + trend)
+        # This completes the Patch-Mean Decoupling loop
+        dec_out = dec_out + predicted_trend
 
         return dec_out, cls_pred, dec_mask
 
